@@ -35,7 +35,7 @@ constexpr uint ADVANCE_FRAME_PIN = 4;
 constexpr uint END_OF_FILM_PIN = 5;
 
 // Signal durations
-constexpr uint32_t FRAME_ADVANCE_DURATION_US = 5000; ///< Duration in microseconds to maintain frame advance signal.
+constexpr uint32_t FRAME_ADVANCE_DURATION_US = 5000;  ///< Duration in microseconds to maintain frame advance signal.
 constexpr uint32_t END_OF_FILM_DURATION_US = 1000000; ///< Duration in microseconds to maintain end-of-film signal.
 
 constexpr uint ADVANCE_FRAME_LED = 25;
@@ -46,22 +46,27 @@ constexpr uint END_OF_FILM_LED = 25;
 // projector lens for about 70 degrees of the 360 degrees area. The time for the shutter blade
 // to cover the lens is 41.67 ms * 70 / 360 = 8.10 ms.
 // The shutter blade begins to cover the lens (the optocoupler). This is when the rising edge of the frame
-// advance signal is emitted. During the EDGE_RISE_DEBOUNCE_DELAY_US time (2000 us) rising edge interrupts
-// are disabled.
+// advance signal is emitted.
 // As soon as the lens is uncovered by the shutter blade, the falling edge of the frame advance signal is
 // emitted and the frame advance signal is passed on to the FT232H chip (see https://github.com/JuPfu/beck-view-digitalize).
 // The signal to the FT232H chip is held high for FRAME_ADVANCE_DURATION_US (5000 us). The FT232H chip sends
 // the frame advance signal to the PC.
-// There shall be no further edge fall interrupts while the frame advance signal is emitted to the FT232H chip.
-// Therefore the debounce delay for the falling edge (EDGE_FALL_DEBOUNCE_DELAY_US) must be greater than
-// FRAME_ADVANCE_DURATION_US.
 //
-constexpr uint EDGE_FALL_DEBOUNCE_DELAY_US = 8000; ///< Debounce duration for falling edge.
-constexpr uint EDGE_RISE_DEBOUNCE_DELAY_US = 2000;  ///< Debounce duration for rising edge.
+// Debouncing is done by time stamps (no edge interrupt is ever disabled, so no edge can get lost):
+//  - A falling edge is only accepted as frame advance if a valid rising edge has been seen before and
+//    at least EDGE_RISE_DEBOUNCE_DELAY_US have passed since that rising edge (suppresses chatter on the
+//    rising edge and keeps the minimum cover time short, so even 30 fps are possible).
+//  - A rising edge is only accepted if at least EDGE_FALL_DEBOUNCE_DELAY_US have passed since the last
+//    accepted frame advance. This must be greater than FRAME_ADVANCE_DURATION_US, so that
+//    crosstalk from the pass-on pulse (end of the 5000 us pulse) can not be taken for a new edge.
+constexpr uint EDGE_FALL_DEBOUNCE_DELAY_US = 8000; ///< Min. time between accepted frame advance and next rising edge.
+constexpr uint EDGE_RISE_DEBOUNCE_DELAY_US = 2000; ///< Min. time between accepted rising edge and falling edge.
 
 // Commands for the queue to manage updates and events
 constexpr uint UPDATE_CMD = 1; ///< Command for updating display.
 constexpr uint EOF_CMD = 2;    ///< Command for end-of-film handling.
+
+constexpr uint FRAME_QUEUE_DEPTH = 8; ///< Queue depth between core 0 (ISR) and core 1 (display).
 
 constexpr uint ADVANCE_FRAME_PIN_PIO = 0; ///< Signal for frame advance.
 constexpr uint END_OF_FILM_PIN_PIO = 1;   ///< Signal for end-of-film.
@@ -78,22 +83,15 @@ static uint32_t eof_signal_duration = 0;   ///< End-of-film signal duration in s
 
 static uint frame_counter = 0; ///< Frame counter to track total frames processed.
 
-static volatile uint irq_status = 0; ///< Stores IRQ status for frame advance signal.
-
-static int lock_num;        /// Lock number for critical section.
+static int lock_num;        /// Lock number for the queue spinlock.
 static queue_t frame_queue; ///< Queue for frame timing data and command exchange between cores.
 
-static volatile uint32_t alarm_failures = 0; // written in ISR (core 0), read on core 1
-
-static uint32_t shown_failures = 0;
-static bool got;
+// State of the frame advance edge detection (only touched by the GPIO ISR on core 0)
+static volatile bool rise_seen = false;     ///< A valid rising edge has been seen, waiting for the falling edge.
+static volatile uint32_t last_rise_us = 0;  ///< Time stamp of the last accepted rising edge.
+static volatile uint32_t last_frame_us = 0; ///< Time stamp of the last accepted frame advance (falling edge).
 
 static struct pt pt; ///< Protothread control structure.
-
-critical_section_t cs1; ///< Critical section to protect shared resources.
-
-static constexpr int RISE = 0;
-static constexpr int FALL = 1;
 
 /**
  * @brief Protothread for updating the display with frame timing and status information.
@@ -106,45 +104,59 @@ static PT_THREAD(update_display(struct pt *pt))
     PT_BEGIN(pt);
 
     static queue_entry_t queue_entry;
+    static queue_entry_t newest_update;
+    static queue_entry_t eof_entry;
+    static bool have_update;
+    static bool have_eof;
 
     while (1)
     {
         // Wait for an entry to be available in the queue
-        PT_WAIT_UNTIL(pt, (got = queue_try_remove(&frame_queue, &queue_entry)) ||
-                              alarm_failures != shown_failures);
+        PT_WAIT_UNTIL(pt, queue_try_remove(&frame_queue, &queue_entry));
 
-        if (alarm_failures != shown_failures)
+        // Redrawing the display takes longer than one frame period (up to 30 fps). Therefore everything that
+        // has piled up in the meantime is drained and only the newest frame update is shown.
+        // The end-of-film entry is never skipped.
+        have_update = false;
+        have_eof = false;
+        do
         {
-            shown_failures = alarm_failures;
-            display_error_info("alarm", shown_failures);
-        }
-        if (!got)
-            continue;
+            if (queue_entry.cmd == UPDATE_CMD)
+            {
+                newest_update = queue_entry;
+                have_update = true;
+            }
+            else if (queue_entry.cmd == EOF_CMD)
+            {
+                eof_entry = queue_entry;
+                have_eof = true;
+            }
+            else
+            {
+                // Handle invalid commands
+                printf("Invalid command %u\n", queue_entry.cmd);
+            }
+        } while (queue_try_remove(&frame_queue, &queue_entry));
 
-        if (queue_entry.cmd == UPDATE_CMD)
+        if (have_update)
         {
             // Calculate FPS and duration for the frame
-            int64_t time_diff_us = absolute_time_diff_us(queue_entry.frame_start, queue_entry.frame_end);
+            int64_t time_diff_us = absolute_time_diff_us(newest_update.frame_start, newest_update.frame_end);
             float fps = 1.0e6 / time_diff_us;
             float duration = time_diff_us / 1.0e6;
 
             // Display frame information
-            display_frame_info(queue_entry.frame_counter, fps, duration);
+            display_frame_info(newest_update.frame_counter, fps, duration);
         }
-        else if (queue_entry.cmd == EOF_CMD)
+        if (have_eof)
         {
             // Calculate average FPS and total duration for end-of-film
-            int64_t time_diff = absolute_time_diff_us(queue_entry.start_time, queue_entry.frame_end);
-            float avg_fps = (1.0e6 / time_diff) * queue_entry.frame_counter;
+            int64_t time_diff = absolute_time_diff_us(eof_entry.start_time, eof_entry.frame_end);
+            float avg_fps = (1.0e6 / time_diff) * eof_entry.frame_counter;
             float duration = time_diff / 1.0e6;
 
             // Display end-of-film information
-            display_eof_info(queue_entry.frame_counter, avg_fps, duration);
-        }
-        else
-        {
-            // Handle invalid commands
-            printf("Invalid command %u\n", queue_entry.cmd);
+            display_eof_info(eof_entry.frame_counter, avg_fps, duration);
         }
     }
 
@@ -234,36 +246,70 @@ void pio_setup(const pio_program_t *program, PIO *pio, uint *sm, uint *offset, u
     pio_sm_set_enabled(*pio, *sm, true);                      // Enable the state machine
 }
 
-// Arms the OPPOSITE edge of the one that was just handled (no locking inside)
-static void __not_in_flash_func(arm_opposite_edge)(int handled_edge)
+/**
+ * @brief Puts an entry into the queue without ever blocking.
+ *
+ * If core 1 is busy drawing and the queue is full, the oldest entries are discarded. They are
+ * display updates only; the signals to the FT232H are generated by the PIO and do not depend on the queue.
+ */
+static void __not_in_flash_func(enqueue_newest)(queue_entry_t *entry)
 {
-    const bool next_is_fall = (handled_edge == RISE);
-    irq_status = next_is_fall ? 1 : 0;
-    gpio_set_irq_enabled(ADVANCE_FRAME_PIN, next_is_fall ? GPIO_IRQ_EDGE_FALL : GPIO_IRQ_EDGE_RISE, true);
+    queue_entry_t discarded;
+    while (!queue_try_add(&frame_queue, entry))
+    {
+        queue_try_remove(&frame_queue, &discarded);
+    }
 }
 
 /**
- * @brief Enables edge interrupt for frame advance signal after debounce delay.
+ * @brief Handles a rising edge of the frame advance signal (shutter blade starts to cover the optocoupler).
  *
- * @param id Alarm ID (unused).
- * @param user_data Additional user data.
- * @return int64_t Always returns 0.
+ * Called from the GPIO ISR on core 0 only.
+ *
+ * @param now Time stamp of the edge in microseconds (time_us_32()).
  */
-int64_t __not_in_flash_func(enable_frame_advance_edge_irq)(alarm_id_t id, void *user_data)
+static void __not_in_flash_func(on_frame_rise)(uint32_t now)
 {
-    critical_section_enter_blocking(&cs1);
-    arm_opposite_edge(static_cast<int>(reinterpret_cast<uintptr_t>(user_data)));
-    critical_section_exit(&cs1);
-    return 0;
+    // Accept only if the last frame advance is long enough ago. This also suppresses crosstalk
+    // caused by the end of the pass-on pulse on the neighbouring pins.
+    if (!rise_seen && (now - last_frame_us) >= EDGE_FALL_DEBOUNCE_DELAY_US)
+    {
+        rise_seen = true;
+        last_rise_us = now;
+    }
 }
 
-static void __not_in_flash_func(arm_edge_irq)(uint32_t delay_us, int handled_edge)
+/**
+ * @brief Handles a falling edge of the frame advance signal (shutter blade uncovers the optocoupler).
+ *
+ * This is the actual frame advance event. Called from the GPIO ISR on core 0 only.
+ *
+ * @param now Time stamp of the edge in microseconds (time_us_32()).
+ */
+static void __not_in_flash_func(on_frame_fall)(uint32_t now)
 {
-    void *ud = reinterpret_cast<void *>(static_cast<uintptr_t>(handled_edge));
-    if (add_alarm_in_us(delay_us, enable_frame_advance_edge_irq, ud, false) <= 0)
+    if (rise_seen && (now - last_rise_us) >= EDGE_RISE_DEBOUNCE_DELAY_US)
     {
-        arm_opposite_edge(handled_edge); // fallback; the ISR already holds cs1
-        alarm_failures = alarm_failures + 1;
+        rise_seen = false;
+        last_frame_us = now;
+
+        if (frame_counter == 0)
+        {
+            init_frame_timing(); // Initialize frame timing at the start
+            // Enable end-of-film detection
+            gpio_set_irq_enabled(END_OF_FILM_PIN, GPIO_IRQ_EDGE_RISE, true);
+        }
+
+        // Trigger PIO for frame advance signal and light LED
+        pio[ADVANCE_FRAME_PIN_PIO]->txf[sm[ADVANCE_FRAME_PIN_PIO]] = frame_signal_duration;
+        pio[ADVANCE_FRAME_LED_PIO]->txf[sm[ADVANCE_FRAME_LED_PIO]] = frame_signal_duration;
+
+        queue_entry_t entry = {0};                               // Initialize queue entry
+        process_frame_timing(&entry, frame_counter, UPDATE_CMD); // Process frame timing data
+
+        enqueue_newest(&entry); // never blocks inside the ISR
+
+        frame_counter++; // Increment the frame counter
     }
 }
 
@@ -280,48 +326,32 @@ void __not_in_flash_func(gpio_irq_callback_isr)(uint gpio, uint32_t event_mask)
 {
     if (gpio == ADVANCE_FRAME_PIN)
     {
-        critical_section_enter_blocking(&cs1);
+        const uint32_t now = time_us_32();
+        const bool has_rise = event_mask & GPIO_IRQ_EDGE_RISE;
+        const bool has_fall = event_mask & GPIO_IRQ_EDGE_FALL;
 
-        gpio_set_irq_enabled(ADVANCE_FRAME_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, false);
-        if (event_mask & GPIO_IRQ_EDGE_FALL)
+        if (has_rise && has_fall)
         {
-            if (irq_status == 1) // If a valid signal is detected
+            // ISR was delayed and both edges are latched: use the current level to find the order
+            if (gpio_get(ADVANCE_FRAME_PIN))
             {
-                irq_status = 3; // Update IRQ status
-                if (frame_counter == 0)
-                {
-                    init_frame_timing(); // Initialize frame timing at the start
-                    // Enable end-of-film detection
-                    gpio_set_irq_enabled(END_OF_FILM_PIN, GPIO_IRQ_EDGE_RISE, true);
-                }
-
-                // Trigger PIO for frame advance signal and light LED
-                pio[ADVANCE_FRAME_PIN_PIO]->txf[sm[ADVANCE_FRAME_PIN_PIO]] = frame_signal_duration;
-                pio[ADVANCE_FRAME_LED_PIO]->txf[sm[ADVANCE_FRAME_LED_PIO]] = frame_signal_duration;
-
-                queue_entry_t entry = {0};                               // Initialize queue entry
-                process_frame_timing(&entry, frame_counter, UPDATE_CMD); // Process frame timing data
-
-                queue_add_blocking(&frame_queue, &entry); // Add processed data to the queue
-
-                // Re-enable IRQ after debounce delay
-                arm_edge_irq(EDGE_FALL_DEBOUNCE_DELAY_US, FALL);
-
-                frame_counter++; // Increment the frame counter
+                on_frame_fall(now); // last edge was rising
+                on_frame_rise(now);
+            }
+            else
+            {
+                on_frame_rise(now); // last edge was falling
+                on_frame_fall(now);
             }
         }
-        else if (event_mask & GPIO_IRQ_EDGE_RISE)
+        else if (has_rise)
         {
-            if (irq_status == 0) // Detect valid rising edge
-            {
-                irq_status = 2; // Update IRQ status
-
-                // Re-enable IRQ after debounce delay
-                arm_edge_irq(EDGE_RISE_DEBOUNCE_DELAY_US, RISE);
-            }
+            on_frame_rise(now);
         }
-
-        critical_section_exit(&cs1); // Exit critical section
+        else if (has_fall)
+        {
+            on_frame_fall(now);
+        }
     }
     else if (gpio == END_OF_FILM_PIN)
     {
@@ -330,9 +360,9 @@ void __not_in_flash_func(gpio_irq_callback_isr)(uint gpio, uint32_t event_mask)
             // Disable further end-of-film interrupts
             gpio_set_irq_enabled(END_OF_FILM_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, false);
 
-            critical_section_enter_blocking(&cs1);
+            // Disable frame advance interrupts (nothing re-enables them until reset)
             gpio_set_irq_enabled(ADVANCE_FRAME_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, false);
-            critical_section_exit(&cs1); // Exit critical section
+            rise_seen = false;
 
             // Trigger PIO for end-of-film signal and light LED
             pio[END_OF_FILM_PIN_PIO]->txf[sm[END_OF_FILM_PIN_PIO]] = eof_signal_duration;
@@ -341,7 +371,7 @@ void __not_in_flash_func(gpio_irq_callback_isr)(uint gpio, uint32_t event_mask)
             queue_entry_t entry;
             process_frame_timing(&entry, frame_counter, EOF_CMD); // Process end-of-film timing data
 
-            queue_add_blocking(&frame_queue, &entry); // Add processed data to the queue
+            enqueue_newest(&entry); // never blocks, the EOF entry is not lost
 
             gpio_put(MOTOR_PIN, 1); // stop motor of projector
 
@@ -384,14 +414,19 @@ void __not_in_flash_func(gpio_irq_callback_isr)(uint gpio, uint32_t event_mask)
  * @brief Initializes the frame advance signal GPIO and ISR.
  *
  * Configures interrupts on ADVANCE_FRAME_PIN and initializes state.
+ * Both edges stay enabled permanently, debouncing is done by time stamps in the ISR.
  */
 void init_signals(void)
 {
     gpio_set_irq_callback(gpio_irq_callback_isr); // Set GPIO ISR callback
 
-    // Initialize IRQ status and configure edge detection
-    irq_status = gpio_get(ADVANCE_FRAME_PIN);
-    gpio_set_irq_enabled(ADVANCE_FRAME_PIN, irq_status ? GPIO_IRQ_EDGE_FALL : GPIO_IRQ_EDGE_RISE, true);
+    // Initialize edge detection state. If the optocoupler is covered right now, a rising edge has already happened.
+    const uint32_t now = time_us_32();
+    rise_seen = gpio_get(ADVANCE_FRAME_PIN);
+    last_rise_us = now - EDGE_RISE_DEBOUNCE_DELAY_US;
+    last_frame_us = now - EDGE_FALL_DEBOUNCE_DELAY_US;
+
+    gpio_set_irq_enabled(ADVANCE_FRAME_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);
 
     gpio_set_irq_enabled(RESET_PIN, GPIO_IRQ_EDGE_FALL, true);
 
@@ -419,11 +454,9 @@ int main()
 
     stdio_init_all(); // Initialize standard I/O
 
-    critical_section_init(&cs1); // Initialize critical section
-
     // Initialize frame queue with a spinlock
     lock_num = spin_lock_claim_unused(true);
-    queue_init_with_spinlock(&frame_queue, sizeof(queue_entry_t), 1, lock_num);
+    queue_init_with_spinlock(&frame_queue, sizeof(queue_entry_t), FRAME_QUEUE_DEPTH, lock_num);
 
     multicore_reset_core1();             // Reset core 1
     multicore_launch_core1(core1_entry); // Launch core 1 entry function
