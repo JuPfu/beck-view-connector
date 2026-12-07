@@ -235,7 +235,7 @@ void pio_setup(const pio_program_t *program, PIO *pio, uint *sm, uint *offset, u
 }
 
 // Arms the OPPOSITE edge of the one that was just handled (no locking inside)
-static void arm_opposite_edge(int handled_edge)
+static void __not_in_flash_func(arm_opposite_edge)(int handled_edge)
 {
     const bool next_is_fall = (handled_edge == RISE);
     irq_status = next_is_fall ? 1 : 0;
@@ -249,7 +249,7 @@ static void arm_opposite_edge(int handled_edge)
  * @param user_data Additional user data.
  * @return int64_t Always returns 0.
  */
-int64_t enable_frame_advance_edge_irq(alarm_id_t id, void *user_data)
+int64_t __not_in_flash_func(enable_frame_advance_edge_irq)(alarm_id_t id, void *user_data)
 {
     critical_section_enter_blocking(&cs1);
     arm_opposite_edge(static_cast<int>(reinterpret_cast<uintptr_t>(user_data)));
@@ -257,7 +257,7 @@ int64_t enable_frame_advance_edge_irq(alarm_id_t id, void *user_data)
     return 0;
 }
 
-static void arm_edge_irq(uint32_t delay_us, int handled_edge)
+static void __not_in_flash_func(arm_edge_irq)(uint32_t delay_us, int handled_edge)
 {
     void *ud = reinterpret_cast<void *>(static_cast<uintptr_t>(handled_edge));
     if (add_alarm_in_us(delay_us, enable_frame_advance_edge_irq, ud, false) <= 0)
@@ -276,7 +276,7 @@ static void arm_edge_irq(uint32_t delay_us, int handled_edge)
  * @param gpio GPIO pin triggering the interrupt.
  * @param event_mask Mask indicating the type of event (rise/fall).
  */
-void gpio_irq_callback_isr(uint gpio, uint32_t event_mask)
+void __not_in_flash_func(gpio_irq_callback_isr)(uint gpio, uint32_t event_mask)
 {
     if (gpio == ADVANCE_FRAME_PIN)
     {

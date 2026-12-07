@@ -2,6 +2,14 @@
 
 #include "../include/st7789/ST7789_TFT.hpp"
 
+// GND     Ground connection for the module. Connect to the GND pin of the Arduino.
+// VCC     Provides power for the module. Connect to the 5V pin of the Arduino.
+// D0/CLK  SPI Clock pin. Used for providing clock pulse for SPI Communication.
+// D1/MOSI Serial Data In pin. Used for sending data to the display.
+// RESET   Reset pin to reset the internal buffer of the display.
+// DC      Data/ Command Pin. Used to control the type of data sent to the display.
+// CS      Chip select pin. Used as the chip select input for the display controller.
+
 namespace
 {
     constexpr uint8_t PIN_CS = 17;
@@ -20,7 +28,7 @@ namespace
 
     ST7789_TFT myTFT;
 
-    void print_value(uint16_t x, uint16_t y, const char *format, float value)
+    void __not_in_flash_func(print_value)(uint16_t x, uint16_t y, const char *format, float value)
     {
         char buffer[20];
 
@@ -30,7 +38,7 @@ namespace
         myTFT.print(buffer);
     };
 
-    void draw_labels()
+    void __not_in_flash_func(draw_labels)()
     {
         myTFT.TFTFontNum(myTFT.TFTFont_ArialRound);
 
@@ -84,7 +92,7 @@ void display_start_info(void)
     draw_labels();
 }
 
-void display_frame_info(uint32_t frame_counter, float fps, float duration)
+void __not_in_flash_func(display_frame_info)(uint32_t frame_counter, float fps, float duration)
 {
     char frame_buf[20];
 
@@ -97,7 +105,7 @@ void display_frame_info(uint32_t frame_counter, float fps, float duration)
     print_value(72, 104, "%9.4f", duration);
 }
 
-void display_error_info(const char *what, uint32_t count)
+void __not_in_flash_func(display_error_info)(const char *what, uint32_t count)
 {
     char buf[24];
     snprintf(buf, sizeof(buf), "%s err:%lu", what, static_cast<unsigned long>(count));
@@ -107,7 +115,7 @@ void display_error_info(const char *what, uint32_t count)
     myTFT.setTextColor(ST7789_WHITE, ST7789_BLACK);
 }
 
-void display_eof_info(uint32_t frame_counter, float avg_fps, float duration)
+void __not_in_flash_func(display_eof_info)(uint32_t frame_counter, float avg_fps, float duration)
 {
     char frame_buf[20], fps_buf[20], duration_buf[20];
 
