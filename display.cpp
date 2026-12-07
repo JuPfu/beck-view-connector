@@ -21,10 +21,10 @@ namespace
     constexpr uint8_t PIN_RST = 20;
     constexpr uint8_t PIN_DC = 21;
 
-    constexpr uint32_t TFT_SPI_FREQ_KHZ = 50000;
+    constexpr uint32_t TFT_SPI_FREQ_KHZ = 30000;
 
-    constexpr uint16_t TFT_WIDTH = 240;  // Screen width in pixels
-    constexpr uint16_t TFT_HEIGHT = 280; // Screen height in pixels
+    constexpr uint16_t TFT_WIDTH = 135;  // Screen width in pixels
+    constexpr uint16_t TFT_HEIGHT = 240; // Screen height in pixels
 
     constexpr uint16_t OFFSET_COL = 0;
     constexpr uint16_t OFFSET_ROW = 0;
