@@ -35,7 +35,7 @@ constexpr uint ADVANCE_FRAME_PIN = 4;
 constexpr uint END_OF_FILM_PIN = 5;
 
 // Signal durations
-constexpr uint32_t FRAME_ADVANCE_DURATION_US = 16000;  ///< Duration in microseconds to maintain frame advance signal.
+constexpr uint32_t FRAME_ADVANCE_DURATION_US = 14000;  ///< Duration in microseconds to maintain frame advance signal.
 constexpr uint32_t END_OF_FILM_DURATION_US = 1000000; ///< Duration in microseconds to maintain end-of-film signal.
 
 constexpr uint ADVANCE_FRAME_LED = 25;
@@ -59,7 +59,7 @@ constexpr uint END_OF_FILM_LED = 25;
 //  - A rising edge is only accepted if at least EDGE_FALL_DEBOUNCE_DELAY_US have passed since the last
 //    accepted frame advance. This must be greater than FRAME_ADVANCE_DURATION_US, so that
 //    crosstalk from the pass-on pulse (end of the FRAME_ADVANCE_DURATION_US us pulse) can not be taken for a new edge.
-constexpr uint EDGE_FALL_DEBOUNCE_DELAY_US = 18000; ///< Min. time between accepted frame advance and next rising edge.
+constexpr uint EDGE_FALL_DEBOUNCE_DELAY_US = 16000; ///< Min. time between accepted frame advance and next rising edge.
 constexpr uint EDGE_RISE_DEBOUNCE_DELAY_US = 2000; ///< Min. time between accepted rising edge and falling edge.
 
 // Commands for the queue to manage updates and events
