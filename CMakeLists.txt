@@ -39,7 +39,7 @@ pico_sdk_init()
 add_executable(beck_view_connector beck_view_connector.cpp)
 
 pico_set_program_name(beck_view_connector "beck_view_connector")
-pico_set_program_version(beck_view_connector "1.0")
+pico_set_program_version(beck_view_connector "2.0")
 
 # by default the header is generated into the build dir
 pico_generate_pio_header(beck_view_connector ${CMAKE_CURRENT_LIST_DIR}/frame_signal.pio)
@@ -57,11 +57,12 @@ target_sources(beck_view_connector PRIVATE
 
 # Modify the below lines to enable/disable output over UART/USB
 pico_enable_stdio_usb(beck_view_connector 0)
-pico_enable_stdio_usb(beck_view_connector 1)
+# pico_enable_stdio_usb(beck_view_connector 1)
 
 # Add the standard include files to the build
 target_include_directories(beck_view_connector PRIVATE
   ${CMAKE_CURRENT_LIST_DIR}
+  ${CMAKE_CURRENT_LIST_DIR}/st7789
 )
 
 # Add any user requested libraries
