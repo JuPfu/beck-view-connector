@@ -276,22 +276,6 @@ static void __not_in_flash_func(on_frame_rise)(uint32_t now)
     {
         rise_seen = true;
         last_rise_us = now;
-    }
-}
-
-/**
- * @brief Handles a falling edge of the frame advance signal (shutter blade uncovers the optocoupler).
- *
- * This is the actual frame advance event. Called from the GPIO ISR on core 0 only.
- *
- * @param now Time stamp of the edge in microseconds (time_us_32()).
- */
-static void __not_in_flash_func(on_frame_fall)(uint32_t now)
-{
-    if (rise_seen && (now - last_rise_us) >= EDGE_RISE_DEBOUNCE_DELAY_US)
-    {
-        rise_seen = false;
-        last_frame_us = now;
 
         if (frame_counter == 0)
         {
@@ -310,6 +294,22 @@ static void __not_in_flash_func(on_frame_fall)(uint32_t now)
         enqueue_newest(&entry); // never blocks inside the ISR
 
         frame_counter++; // Increment the frame counter
+    }
+}
+
+/**
+ * @brief Handles a falling edge of the frame advance signal (shutter blade uncovers the optocoupler).
+ *
+ * This is the actual frame advance event. Called from the GPIO ISR on core 0 only.
+ *
+ * @param now Time stamp of the edge in microseconds (time_us_32()).
+ */
+static void __not_in_flash_func(on_frame_fall)(uint32_t now)
+{
+    if (rise_seen && (now - last_rise_us) >= EDGE_RISE_DEBOUNCE_DELAY_US)
+    {
+        rise_seen = false;
+        last_frame_us = now;
     }
 }
 
